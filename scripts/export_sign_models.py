@@ -56,11 +56,7 @@ def export_forest(filename: str) -> dict:
 
 def main() -> None:
     DESTINATION.mkdir(parents=True, exist_ok=True)
-    for source, target in (
-        ("sign_model.pkl", "sign-model.json.gz"),
-        ("number_model.pkl", "number-model.json.gz"),
-        ("sequence_model.pkl", "sequence-model.json.gz"),
-    ):
+    for source, target in (("number_model.pkl", "number-model.json.gz"),):
         model = export_forest(source)
         output = DESTINATION / target
         with output.open("wb") as raw_file:

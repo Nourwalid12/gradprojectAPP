@@ -1,5 +1,5 @@
-import type { SignRecognizer } from './sign-recognition.types';
+import type { RecognitionMode, SignRecognizer } from './sign-recognition.types';
 
-export async function createSignRecognizer(): Promise<SignRecognizer> {
+export async function createSignRecognizer(_mode?: RecognitionMode): Promise<SignRecognizer> {
   throw new Error('On-device MediaPipe recognition is available in the web app.');
 }

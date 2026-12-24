@@ -6,6 +6,12 @@ node_modules/
 .npm-cache/
 .expo-user-cache/
 models/
+!public/models/
+public/models/*
+!public/models/*.json.gz
+!public/models/*.task
+!public/models/asl-transformer.onnx
+!public/models/asl-transformer-metadata.json
 vosk-model.zip
 
 # Expo

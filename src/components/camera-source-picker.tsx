@@ -33,17 +33,17 @@ export function CameraSourcePicker({ source, onSourceChange, streamUrl, onStream
       {source === 'pi' ? (
         <>
           <TextInput
-            accessibilityLabel="Secure Raspberry Pi camera stream URL"
+            accessibilityLabel="Raspberry Pi camera stream URL"
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
             onChangeText={onStreamUrlChange}
-            placeholder="https://…/stream.mjpg"
+            placeholder="https://… or http://192.168.x.x…"
             placeholderTextColor="#89968D"
             value={streamUrl}
             style={styles.urlInput}
           />
-          <Text style={styles.hint}>Paste the secure HTTPS stream address from the Raspberry Pi.</Text>
+          <Text style={styles.hint}>Use the HTTPS tunnel remotely, or the Pi’s local HTTP address on the same Wi-Fi.</Text>
         </>
       ) : null}
     </View>

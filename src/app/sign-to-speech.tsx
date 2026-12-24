@@ -1,7 +1,7 @@
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import Constants from 'expo-constants';
 import { useIsFocused, useRouter } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -13,11 +13,16 @@ import {
   View,
 } from 'react-native';
 import { createSignRecognizer } from '@/services/sign-recognition';
-import type { SignRecognizer } from '@/services/sign-recognition.types';
+import type { RecognitionMode, SignRecognizer } from '@/services/sign-recognition.types';
+import { translateSignLabel } from '@/services/sign-labels';
+import { buildSentence, type Gender } from '@/services/sentence-builder';
+import { markVoiceFinished, markVoiceStarted, speechDurationLimit } from '@/services/voice-busy';
 import { CameraSourcePicker } from '@/components/camera-source-picker';
 import { PiCameraStream } from '@/components/pi-camera-stream';
 import {
-  isSecurePiStreamUrl,
+  cameraErrorMessage,
+  explainCameraFailure,
+  isAllowedPiStreamUrl,
   loadCameraSource,
   loadPiStreamUrl,
   saveCameraSource,
@@ -25,31 +30,60 @@ import {
 } from '@/services/camera-source';
 import type { CameraSource } from '@/services/camera-source';
 
-type RecognitionMode = 'words' | 'numbers';
 type VoiceLanguage = 'en' | 'ar';
-
-const arabicWords: Record<string, string> = {
-  Bye: 'مع السلامة', Hello: 'مرحباً', I: 'أنا', No: 'لا', Perfect: 'ممتاز',
-  'Thank You': 'شكراً', Yes: 'نعم', help: 'مساعدة', i_love_you: 'أحبك',
-  my: 'لي', name: 'اسم', want: 'أريد',
-  '0': 'صفر', '1': 'واحد', '2': 'اثنان', '3': 'ثلاثة', '4': 'أربعة',
-};
-
-function getVoiceText(sign: string, language: VoiceLanguage) {
-  return language === 'ar' ? (arabicWords[sign] ?? sign) : sign.replaceAll('_', ' ');
-}
 
 type SignVoicePlayer = {
   play: (assetKey: string) => Promise<void>;
   stop: () => void;
   dispose: () => void;
+  isPlaying: () => boolean;
 };
 
-function getVoiceAssetKey(sign: string, language: VoiceLanguage) {
+const signsWithRecordedVoice = new Set([
+  'Bye', 'Hello', 'I', 'No', 'Perfect', 'Thank You', 'Yes', 'help', 'i_love_you', 'my', 'name', 'want',
+]);
+
+function getVoiceAssetKey(sign: string, language: VoiceLanguage): string | null {
+  // Words from the word model ("hello", "i love you") use the phone voice, like before: on iPhone,
+  // playing a recorded clip can leave the phone voice silent for the sentence Speak buttons.
+  if (!/^\d+$/.test(sign) && !signsWithRecordedVoice.has(sign)) return null;
   const clipName = /^\d+$/.test(sign)
     ? `number-${sign}`
     : sign.toLowerCase().replaceAll('_', '-').replaceAll(' ', '-');
   return `${language}/${clipName}`;
+}
+
+let activeUtterance: SpeechSynthesisUtterance | null = null;
+
+function speakWithDeviceVoice(text: string, language: VoiceLanguage) {
+  if (typeof window.speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') {
+    return Promise.reject(new Error('This browser does not support voice playback for this sign.'));
+  }
+
+  const synth = window.speechSynthesis;
+  // iPhone: cancel() right before speak() can make speak() silent, and the voice can get stuck
+  // paused. Only cancel when something is speaking, and resume first.
+  if (synth.speaking || synth.pending) synth.cancel();
+  synth.resume();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = language === 'ar' ? 'ar' : 'en-US';
+  utterance.rate = 0.95;
+  // Safari can drop an utterance that nothing refers to before it is spoken.
+  activeUtterance = utterance;
+
+  return new Promise<void>((resolve, reject) => {
+    const voiceId = markVoiceStarted(speechDurationLimit(text));
+    utterance.onend = () => { markVoiceFinished(voiceId); resolve(); };
+    utterance.onerror = (event) => { markVoiceFinished(voiceId); reject(new Error(`Could not speak this sign (${event.error}).`)); };
+    window.speechSynthesis.speak(utterance);
+  });
+}
+
+function playSignVoice(player: SignVoicePlayer, sign: string, language: VoiceLanguage) {
+  const assetKey = getVoiceAssetKey(sign, language);
+  if (assetKey) return player.play(assetKey);
+  player.stop();
+  return speakWithDeviceVoice(translateSignLabel(sign, language), language);
 }
 
 function createSignVoicePlayer(): SignVoicePlayer {
@@ -61,6 +95,7 @@ function createSignVoicePlayer(): SignVoicePlayer {
   let disposed = false;
   let generation = 0;
   let isPlaying = false;
+  let voiceId = 0;
 
   const playNext = (assetKey: string, playGeneration: number): Promise<void> => {
     if (disposed || playGeneration !== generation) return Promise.resolve();
@@ -70,23 +105,31 @@ function createSignVoicePlayer(): SignVoicePlayer {
     }
 
     isPlaying = true;
+    voiceId = markVoiceStarted(8000);
     audio.src = `/sign-voices/${assetKey}.wav`;
     // Call play immediately. On iOS, waiting for fetch/decode first can lose
     // the tap gesture required to start audio in a Home Screen web app.
     return audio.play().then(() => undefined).catch((error: unknown) => {
       isPlaying = false;
+      markVoiceFinished(voiceId);
       throw error;
     });
   };
 
-  audio.addEventListener('ended', () => {
+  const finished = () => {
     isPlaying = false;
+    markVoiceFinished(voiceId);
     if (!disposed) {
         const nextAsset = pendingAsset;
         pendingAsset = null;
         if (nextAsset) void playNext(nextAsset, generation);
     }
-  });
+  };
+  audio.addEventListener('ended', finished);
+  // If the phone stops the clip early (paused or failed), 'ended' never comes: without this
+  // the player would think it is still playing and queue every later word forever (no voice).
+  audio.addEventListener('pause', () => { if (isPlaying && !audio.ended) finished(); });
+  audio.addEventListener('error', () => { if (isPlaying) finished(); });
 
   return {
     play: (assetKey) => {
@@ -100,6 +143,7 @@ function createSignVoicePlayer(): SignVoicePlayer {
       audio.pause();
       audio.currentTime = 0;
     },
+    isPlaying: () => isPlaying && !audio.paused,
     dispose: () => {
       disposed = true;
       generation += 1;
@@ -141,16 +185,22 @@ export default function SignToSpeechScreen() {
   const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>('en');
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState('Tap Enable voice to hear signs.');
-  const modeRef = useRef<RecognitionMode>('words');
   const spokenSign = useRef<string | null>(null);
   const voicePlayer = useRef<SignVoicePlayer | null>(null);
-  useEffect(() => { modeRef.current = mode; }, [mode]);
   const [handCount, setHandCount] = useState<number | null>(null);
   const [prediction, setPrediction] = useState<string | null>(null);
   const [confidence, setConfidence] = useState<number | null>(null);
   const [error, setError] = useState('');
+  // Sentence: every sure word is added (like the teammate's test page); tap a word to remove it.
+  const [sentence, setSentence] = useState<string[]>([]);
+  const lastWordResultId = useRef(0);
+  // Corrected sentence (ported from the teammate's asl_sentence.py).
+  const [gender, setGender] = useState<Gender>('m');
+  const ruleSentence = useMemo(() => buildSentence(sentence, gender), [sentence, gender]);
+  const shownSentence = ruleSentence;
+
   const usesPiCamera = Platform.OS === 'web' && cameraSource === 'pi';
-  const securePiStreamUrl = isSecurePiStreamUrl(piStreamUrl.trim()) ? piStreamUrl.trim() : '';
+  const securePiStreamUrl = isAllowedPiStreamUrl(piStreamUrl.trim()) ? piStreamUrl.trim() : '';
 
   const changeCameraSource = (source: CameraSource) => {
     setCameraSourceState(source);
@@ -163,6 +213,15 @@ export default function SignToSpeechScreen() {
     setError('');
   };
 
+  const changeMode = (nextMode: RecognitionMode) => {
+    setMode(nextMode);
+    setHandCount(null);
+    setPrediction(null);
+    setConfidence(null);
+    setError('');
+    spokenSign.current = null;
+  };
+
   const changePiStreamUrl = (url: string) => {
     setPiStreamUrlState(url);
     savePiStreamUrl(url);
@@ -171,11 +230,20 @@ export default function SignToSpeechScreen() {
     setError('');
   };
 
+  const speakSentence = (language: VoiceLanguage) => {
+    if (!sentence.length) return;
+    voicePlayer.current?.stop();
+    const text = language === 'ar' ? shownSentence.arabic : shownSentence.english;
+    setError('');
+    setVoiceStatus(`Speaking: ${text}`);
+    // Called straight from the tap so iPhone allows the voice to start.
+    void speakWithDeviceVoice(text, language)
+      .then(() => setVoiceStatus(`Spoke: ${text}`))
+      .catch((speechError) => setError(speechError instanceof Error ? speechError.message : 'Could not speak the sentence.'));
+  };
+
   const speakFromTap = (language: VoiceLanguage) => {
     const selectedSign = handCount && prediction ? prediction : null;
-    const assetKey = selectedSign
-      ? getVoiceAssetKey(selectedSign, language)
-      : `${language}/ready`;
     try {
       const player = voicePlayer.current ?? createSignVoicePlayer();
       voicePlayer.current = player;
@@ -183,8 +251,11 @@ export default function SignToSpeechScreen() {
       setVoiceEnabled(true);
       setError('');
       setVoiceStatus('Loading voice…');
-      void player.play(assetKey).then(() => {
-        setVoiceStatus(selectedSign ? `Speaking: ${getVoiceText(selectedSign, language)}` : 'Voice is working.');
+      const playback = selectedSign
+        ? playSignVoice(player, selectedSign, language)
+        : player.play(`${language}/ready`);
+      void playback.then(() => {
+        setVoiceStatus(selectedSign ? `Speaking: ${translateSignLabel(selectedSign, language)}` : 'Voice is working.');
       }).catch((audioError) => {
         setVoiceEnabled(false);
         setVoiceStatus('Tap Enable voice to hear signs.');
@@ -196,20 +267,22 @@ export default function SignToSpeechScreen() {
   };
 
   useEffect(() => {
-    if (Platform.OS !== 'web' || !voiceEnabled || !recognitionReady || handCount === 0 || !prediction) return;
+    // A new sign started or the last word was cleared: let the next word be spoken even if it is the same word again.
+    if (mode === 'words' && (prediction === 'Signing…' || prediction === 'No Hand')) spokenSign.current = null;
+    if (Platform.OS !== 'web' || !voiceEnabled || !recognitionReady || !prediction || prediction === 'No Hand' || prediction === 'Signing…' || prediction === 'Hold letter…' || prediction === 'Not sure' || confidence === null || confidence <= 0) return;
     const timer = window.setTimeout(() => {
       if (spokenSign.current === `${voiceLanguage}:${prediction}`) return;
       spokenSign.current = `${voiceLanguage}:${prediction}`;
       const player = voicePlayer.current;
       if (!player) return;
-      void player.play(getVoiceAssetKey(prediction, voiceLanguage)).then(() => {
-        setVoiceStatus(`Speaking: ${getVoiceText(prediction, voiceLanguage)}`);
+      void playSignVoice(player, prediction, voiceLanguage).then(() => {
+        setVoiceStatus(`Speaking: ${translateSignLabel(prediction, voiceLanguage)}`);
       }).catch((audioError) => {
         setError(audioError instanceof Error ? audioError.message : 'Could not play the recognized sign.');
       });
-    }, 600);
+    }, mode === 'words' ? 0 : 600); // a word is already final; letters/numbers wait for a steady answer
     return () => window.clearTimeout(timer);
-  }, [handCount, prediction, recognitionReady, voiceEnabled, voiceLanguage]);
+  }, [confidence, handCount, mode, prediction, recognitionReady, voiceEnabled, voiceLanguage]);
 
   useEffect(() => () => {
     voicePlayer.current?.dispose();
@@ -219,8 +292,11 @@ export default function SignToSpeechScreen() {
   useEffect(() => {
     if ((Platform.OS === 'web' && cameraSource === 'pi') || !permission || permission.granted || permissionRequestStarted.current) return;
     permissionRequestStarted.current = true;
-    void requestPermission().then((result) => {
-      if (!result.granted) setError('Camera access is needed to recognize signs.');
+    void requestPermission().then(async (result) => {
+      if (result.granted) return;
+      // On web, expo-camera hides why the camera failed (for example "device in use"): find out and show it.
+      const reason = Platform.OS === 'web' ? await explainCameraFailure() : '';
+      setError(reason || 'Camera access is needed to recognize signs.');
     }).catch(() => {
       setError('Could not request camera access. Check the app permissions in your phone settings.');
     });
@@ -258,12 +334,17 @@ export default function SignToSpeechScreen() {
 
         requestInFlight.current = true;
         try {
-          const result = activeRecognizer.predict(frame, modeRef.current);
+          const result = activeRecognizer.predict(frame, mode);
+          if (mounted && mode === 'words' && result.result_id && result.result_id !== lastWordResultId.current) {
+            lastWordResultId.current = result.result_id;
+            const word = result.sign;
+            if (word && word !== 'Not sure') setSentence((current) => [...current, word]);
+          }
           if (mounted) {
             setHandCount(result.hand_count);
             setPrediction(result.sign);
             setConfidence(result.confidence);
-            setError('');
+            setError(result.error ?? '');
           }
         } catch (detectionError) {
           if (mounted) {
@@ -277,7 +358,8 @@ export default function SignToSpeechScreen() {
 
       const loadRecognizer = async () => {
         try {
-          recognizer = await createSignRecognizer();
+          recognizer = await createSignRecognizer(mode);
+          lastWordResultId.current = 0;
           if (!mounted) {
             recognizer.close();
             recognizer = null;
@@ -285,7 +367,7 @@ export default function SignToSpeechScreen() {
           }
           setError('');
           setRecognitionReady(true);
-          timer = setInterval(detectLocally, 300);
+          timer = setInterval(detectLocally, 100);
           detectLocally();
         } catch (recognizerError) {
           if (mounted) {
@@ -320,7 +402,7 @@ export default function SignToSpeechScreen() {
         const response = await fetch(`${serverUrl.replace(/\/$/, '')}/predict`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image: photo.base64, mode: modeRef.current }),
+          body: JSON.stringify({ image: photo.base64, mode }),
         });
         const result = (await response.json()) as RecognitionResponse;
         if (!response.ok) throw new Error(result.error ?? 'Sign recognition request failed.');
@@ -355,7 +437,7 @@ export default function SignToSpeechScreen() {
       mounted = false;
       clearInterval(timer);
     };
-  }, [cameraReady, isDetecting, isFocused, serverUrl]);
+  }, [cameraReady, isDetecting, isFocused, serverUrl, mode]);
 
   return (
     <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
@@ -366,7 +448,7 @@ export default function SignToSpeechScreen() {
         <Text style={styles.headerTitle}>Sign to Speech</Text>
         <View style={styles.headerSpacer} />
         <View style={styles.modePill}>
-          <Text style={styles.modePillText}>{mode === 'words' ? 'Words' : 'Numbers'}</Text>
+          <Text style={styles.modePillText}>{mode === 'words' ? 'Words' : mode === 'letters' ? 'Letters' : 'Numbers'}</Text>
           <Text style={styles.modePillArrow}>⌄</Text>
         </View>
       </View>
@@ -397,7 +479,7 @@ export default function SignToSpeechScreen() {
               onError={() => {
                 setCameraReady(false);
                 setIsDetecting(false);
-                setError('Could not load the Raspberry Pi stream. Check that its HTTPS tunnel is running and the URL is correct.');
+                setError('Could not load the Raspberry Pi stream. Check that the server is running and the URL is correct.');
               }}
             />
           ) : (
@@ -411,10 +493,10 @@ export default function SignToSpeechScreen() {
                 setIsDetecting(true);
                 setError('');
               }}
-              onMountError={({ message }) => {
+              onMountError={(event) => {
                 setCameraReady(false);
                 setIsDetecting(false);
-                setError(message);
+                setError(cameraErrorMessage(event));
               }}
             />
           )}
@@ -437,13 +519,19 @@ export default function SignToSpeechScreen() {
           <Text style={styles.cameraTitle}>{usesPiCamera ? 'Pi camera stream needed' : permission ? 'Camera access needed' : 'Opening camera…'}</Text>
           <Text style={styles.cameraDescription}>
             {usesPiCamera
-              ? 'Paste a secure HTTPS stream URL above to use the Raspberry Pi camera.'
-              : 'Allow camera access so SignBridge can recognize signs and numbers.'}
+              ? 'Paste the Raspberry Pi stream URL above. Local HTTP works only on the same Wi-Fi.'
+              : `Allow camera access so SignBridge can recognize ${mode === 'words' ? 'words' : mode}.`}
           </Text>
           {!usesPiCamera && !permission?.granted ? (
             <Pressable
               style={styles.allowButton}
-              onPress={() => void requestPermission()}
+              onPress={() => {
+                void requestPermission().then(async (result) => {
+                  if (result.granted) { setError(''); return; }
+                  const reason = Platform.OS === 'web' ? await explainCameraFailure() : '';
+                  setError(reason || 'Camera access is needed to recognize signs.');
+                });
+              }}
             >
               <Text style={styles.buttonText}>Allow camera</Text>
             </Pressable>
@@ -457,12 +545,18 @@ export default function SignToSpeechScreen() {
             <Text style={styles.resultCheck}>{prediction ? '✓' : '·'}</Text>
           </View>
           <Text style={styles.resultLabel}>
-            {prediction ? 'Recognized Sign' : mode === 'words' ? 'Word Recognition' : 'Number Recognition'}
+            {prediction && prediction !== 'No Hand' && prediction !== 'Signing…' ? `Recognized ${mode === 'words' ? 'Word' : mode === 'letters' ? 'Letter' : 'Number'}` : `${mode === 'words' ? 'Word' : mode === 'letters' ? 'Letter' : 'Number'} Recognition`}
           </Text>
           {isDetecting ? <ActivityIndicator color="#0A7656" size="small" /> : null}
         </View>
         <Text style={styles.resultText}>
-          {prediction ?? (isDetecting ? (recognitionReady ? 'Waiting for a hand…' : 'Loading sign recognition…') : 'Opening camera…')}
+          {prediction && prediction !== 'No Hand' && prediction !== 'Signing…'
+            ? translateSignLabel(prediction, voiceLanguage)
+            : prediction === 'Signing…'
+              ? 'Signing…'
+            : isDetecting
+              ? recognitionReady ? 'Waiting for a hand…' : 'Loading sign recognition…'
+              : 'Opening camera…'}
         </Text>
         {handCount !== null && handCount > 0 ? (
           <Text style={styles.confidence}>
@@ -474,36 +568,65 @@ export default function SignToSpeechScreen() {
         )}
       </View>
 
+      {mode === 'words' ? (
+        <View style={styles.sentenceCard}>
+          <Text style={styles.sectionLabel}>Sentence</Text>
+          <Text style={styles.helperText}>Every recognized word is added here and turned into a corrected sentence. Tap a word to remove it.</Text>
+          {sentence.length ? (
+            <>
+              <View style={styles.chips}>
+                {sentence.map((word, index) => (
+                  <Pressable
+                    key={`${index}-${word}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${translateSignLabel(word, 'en')}`}
+                    style={styles.chip}
+                    onPress={() => setSentence((current) => current.filter((_, i) => i !== index))}>
+                    <Text style={styles.chipText}>{translateSignLabel(word, 'en')} ✕</Text>
+                  </Pressable>
+                ))}
+              </View>
+              <Text style={styles.sentenceArabic}>{shownSentence.arabic}</Text>
+              <Text style={styles.sentenceEnglish}>{shownSentence.english}</Text>
+            </>
+          ) : (
+            <Text style={styles.sentenceEmpty}>No words yet</Text>
+          )}
+          <View style={styles.sentenceOptions}>
+            <Text style={styles.helperText}>Speaker:</Text>
+            {(['m', 'f'] as const).map((item) => (
+              <Pressable
+                key={item}
+                accessibilityRole="button"
+                style={[styles.optionPill, gender === item && styles.optionPillActive]}
+                onPress={() => setGender(item)}>
+                <Text style={[styles.optionPillText, gender === item && styles.optionPillTextActive]}>
+                  {item === 'm' ? 'Male' : 'Female'}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+          <View style={styles.sentenceButtons}>
+            <Pressable style={[styles.sentenceButton, styles.sentenceButtonMain]} disabled={!sentence.length} onPress={() => speakSentence('ar')}>
+              <Text style={[styles.sentenceButtonText, styles.sentenceButtonTextMain]}>🔊 Speak Arabic</Text>
+            </Pressable>
+            <Pressable style={styles.sentenceButton} disabled={!sentence.length} onPress={() => speakSentence('en')}>
+              <Text style={styles.sentenceButtonText}>🔊 Speak English</Text>
+            </Pressable>
+            <Pressable style={styles.sentenceButton} disabled={!sentence.length} onPress={() => setSentence([])}>
+              <Text style={styles.sentenceButtonText}>Clear</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       <Text style={styles.sectionLabel}>Recognition mode</Text>
       <View style={styles.modeToggle}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ selected: mode === 'words' }}
-          style={[styles.modeButton, mode === 'words' && styles.modeButtonActive]}
-          onPress={() => {
-            setMode('words');
-            setPrediction(null);
-            setConfidence(null);
-          }}
-        >
-          <Text style={[styles.modeButtonText, mode === 'words' && styles.modeButtonTextActive]}>
-            Words
-          </Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityState={{ selected: mode === 'numbers' }}
-          style={[styles.modeButton, mode === 'numbers' && styles.modeButtonActive]}
-          onPress={() => {
-            setMode('numbers');
-            setPrediction(null);
-            setConfidence(null);
-          }}
-        >
-          <Text style={[styles.modeButtonText, mode === 'numbers' && styles.modeButtonTextActive]}>
-            Numbers
-          </Text>
-        </Pressable>
+        {(['words', 'letters', 'numbers'] as const).map((item) => (
+          <Pressable key={item} accessibilityRole="button" accessibilityState={{ selected: mode === item }} style={[styles.modeButton, mode === item && styles.modeButtonActive]} onPress={() => changeMode(item)}>
+            <Text style={[styles.modeButtonText, mode === item && styles.modeButtonTextActive]}>{item === 'words' ? 'Words' : item === 'letters' ? 'Letters' : 'Numbers'}</Text>
+          </Pressable>
+        ))}
       </View>
 
       {Platform.OS === 'web' ? (
@@ -655,4 +778,21 @@ const styles = StyleSheet.create({
   retryButton: { alignSelf: 'center', backgroundColor: '#064B3B', borderRadius: 22, paddingHorizontal: 20, paddingVertical: 11, marginTop: 14 },
   retryButtonText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
   error: { color: '#B42318', fontSize: 13, lineHeight: 19, marginTop: 12 },
+  sentenceCard: { backgroundColor: '#FFFDF8', borderColor: '#ECE8DA', borderWidth: 1, borderRadius: 24, padding: 18, marginBottom: 16 },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+  chip: { backgroundColor: '#D4EBDD', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 7 },
+  chipText: { color: '#0B684F', fontSize: 14, fontWeight: '700' },
+  sentenceArabic: { color: '#132922', fontSize: 24, lineHeight: 34, fontWeight: '700', textAlign: 'right', writingDirection: 'rtl', marginTop: 10 },
+  sentenceEnglish: { color: '#3D5249', fontSize: 16, lineHeight: 22, fontWeight: '600', marginTop: 4 },
+  sentenceOptions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 12 },
+  optionPill: { backgroundColor: '#E9E6D9', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 7 },
+  optionPillActive: { backgroundColor: '#0B684F' },
+  optionPillText: { color: '#0B684F', fontSize: 13, fontWeight: '700' },
+  optionPillTextActive: { color: '#FFFFFF' },
+  sentenceEmpty: { color: '#78847C', fontSize: 14, marginTop: 10 },
+  sentenceButtons: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14 },
+  sentenceButton: { backgroundColor: '#E9E6D9', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 10 },
+  sentenceButtonMain: { backgroundColor: '#064B3B' },
+  sentenceButtonText: { color: '#0B684F', fontSize: 13, fontWeight: '700' },
+  sentenceButtonTextMain: { color: '#FFFFFF' },
 });

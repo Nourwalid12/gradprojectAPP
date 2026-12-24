@@ -2,7 +2,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import Constants from 'expo-constants';
 import { requestRecordingPermissionsAsync, useAudioStream } from 'expo-audio';
 import { useFocusEffect, useIsFocused, useRouter } from 'expo-router';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,12 +15,16 @@ import {
 } from 'react-native';
 import { createSignRecognizer } from '@/services/sign-recognition';
 import type { SignRecognizer } from '@/services/sign-recognition.types';
+import { translateSignLabel } from '@/services/sign-labels';
+import { buildSentence, type Gender } from '@/services/sentence-builder';
+import { markVoiceFinished, markVoiceStarted, speechDurationLimit } from '@/services/voice-busy';
 import { startBrowserSpeechRecognition } from '@/services/browser-speech-recognition';
 import type { BrowserSpeechSession } from '@/services/browser-speech-recognition.types';
 import { CameraSourcePicker } from '@/components/camera-source-picker';
 import { PiCameraStream } from '@/components/pi-camera-stream';
 import {
-  isSecurePiStreamUrl,
+  cameraErrorMessage,
+  isAllowedPiStreamUrl,
   loadCameraSource,
   loadPiStreamUrl,
   saveCameraSource,
@@ -66,8 +70,33 @@ export default function TwoWayConversationScreen() {
   const [transcript, setTranscript] = useState('');
   const [speechStatus, setSpeechStatus] = useState('Start a conversation to use the microphone.');
   const [signError, setSignError] = useState('');
+  // Recognized words become one corrected sentence (same as Sign to Speech).
+  const [sentence, setSentence] = useState<string[]>([]);
+  const lastWordResultId = useRef(0);
+  const [gender, setGender] = useState<Gender>('m');
+  const ruleSentence = useMemo(() => buildSentence(sentence, gender), [sentence, gender]);
+  const shownSentence = ruleSentence;
+
+
+  const activeUtterance = useRef<SpeechSynthesisUtterance | null>(null);
+  const speakSentence = () => {
+    const text = language === 'ar' ? shownSentence.arabic : shownSentence.english;
+    if (!text || Platform.OS !== 'web' || typeof window === 'undefined' || !window.speechSynthesis) return;
+    const synth = window.speechSynthesis;
+    // iPhone: cancel() right before speak() can make speak() silent. Only cancel when something is speaking.
+    if (synth.speaking || synth.pending) synth.cancel();
+    synth.resume();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = language === 'ar' ? 'ar' : 'en-US';
+    activeUtterance.current = utterance; // Safari can drop an utterance nothing refers to
+    const voiceId = markVoiceStarted(speechDurationLimit(text));
+    utterance.onend = () => markVoiceFinished(voiceId);
+    utterance.onerror = () => markVoiceFinished(voiceId);
+    synth.speak(utterance);
+  };
+
   const usesPiCamera = Platform.OS === 'web' && cameraSource === 'pi';
-  const securePiStreamUrl = isSecurePiStreamUrl(piStreamUrl.trim()) ? piStreamUrl.trim() : '';
+  const securePiStreamUrl = isAllowedPiStreamUrl(piStreamUrl.trim()) ? piStreamUrl.trim() : '';
 
   const changeCameraSource = (source: CameraSource) => {
     setCameraSourceState(source);
@@ -187,8 +216,14 @@ export default function TwoWayConversationScreen() {
       inFlight.current = true;
       try {
         const result = activeRecognizer.predict(frame, modeRef.current);
+        if (mounted && modeRef.current === 'words' && result.result_id && result.result_id !== lastWordResultId.current) {
+          lastWordResultId.current = result.result_id;
+          const word = result.sign;
+          if (word && word !== 'Not sure') setSentence((current) => [...current, word]);
+        }
         if (mounted) {
-          setSign(result.hand_count > 0 ? result.sign : 'Show a sign to the camera');
+          // A word is answered after the hands go down, so keep showing it when no hand is visible.
+          setSign(result.sign && result.sign !== 'No Hand' ? result.sign : 'Show a sign to the camera');
           setConfidence(result.confidence ?? null);
           setSignError('');
         }
@@ -201,14 +236,14 @@ export default function TwoWayConversationScreen() {
 
     const loadRecognizer = async () => {
       try {
-        recognizer = await createSignRecognizer();
+        recognizer = await createSignRecognizer(modeRef.current);
         if (!mounted) {
           recognizer.close();
           recognizer = null;
           return;
         }
         setSignRecognitionReady(true);
-        timer = setInterval(detectLocally, 300);
+        timer = setInterval(detectLocally, 100);
         detectLocally();
       } catch (error) {
         if (mounted) {
@@ -399,17 +434,17 @@ export default function TwoWayConversationScreen() {
               onLoad={() => { setCameraReady(true); setSignError(''); }}
               onError={() => {
                 setCameraReady(false);
-                setSignError('Could not load the Raspberry Pi stream. Check that its HTTPS tunnel is running and the URL is correct.');
+                setSignError('Could not load the Raspberry Pi stream. Check that the server is running and the URL is correct.');
               }}
             />
           ) : (
-            <View style={styles.cameraPlaceholder}><Text style={styles.cameraPlaceholderText}>Paste a secure HTTPS Pi stream URL above</Text></View>
+            <View style={styles.cameraPlaceholder}><Text style={styles.cameraPlaceholderText}>Paste a Raspberry Pi stream URL above (local HTTP works on the same Wi-Fi)</Text></View>
           )
         ) : cameraPermission?.granted && focused ? (
           <CameraView
             ref={cameraRef} style={StyleSheet.absoluteFill} facing="front" mirror
             onCameraReady={() => setCameraReady(true)}
-            onMountError={({ message }) => { setCameraReady(false); setSignError(message); }}
+            onMountError={(event) => { setCameraReady(false); setSignError(cameraErrorMessage(event)); }}
           />
         ) : <View style={styles.cameraPlaceholder}><Text style={styles.cameraPlaceholderText}>Allow camera access to recognize signs</Text></View>}
         <View style={styles.cameraStatus}><Text style={styles.cameraStatusText}>{Platform.OS === 'web' || conversationActive ? 'Sign recognition is running' : 'Camera ready for the conversation'}</Text></View>
@@ -418,11 +453,58 @@ export default function TwoWayConversationScreen() {
       <View style={styles.resultCard}>
         <Text style={styles.sectionTitle}>Sign from the deaf person</Text>
         <Text style={styles.resultText}>
-          {Platform.OS === 'web' && cameraReady && !signRecognitionReady ? 'Loading sign recognition…' : sign}
+          {Platform.OS === 'web' && cameraReady && !signRecognitionReady
+            ? 'Loading sign recognition…'
+            : translateSignLabel(sign, language)}
         </Text>
         {confidence !== null ? <Text style={styles.confidence}>Confidence: {confidence}%</Text> : null}
         {signError ? <Text style={styles.error}>{signError}</Text> : null}
       </View>
+
+      {mode === 'words' ? (
+        <View style={styles.resultCard}>
+          <Text style={styles.sectionTitle}>Sentence</Text>
+          {sentence.length ? (
+            <>
+              <View style={styles.chips}>
+                {sentence.map((word, index) => (
+                  <Pressable
+                    key={`${index}-${word}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${translateSignLabel(word, 'en')}`}
+                    style={styles.chip}
+                    onPress={() => setSentence((current) => current.filter((_, i) => i !== index))}>
+                    <Text style={styles.chipText}>{translateSignLabel(word, 'en')} ✕</Text>
+                  </Pressable>
+                ))}
+              </View>
+              <Text style={[styles.transcript, styles.arabic, styles.sentenceArabic]}>{shownSentence.arabic}</Text>
+              <Text style={styles.sentenceEnglish}>{shownSentence.english}</Text>
+            </>
+          ) : (
+            <Text style={styles.status}>Recognized words are added here and turned into a corrected sentence. Tap a word to remove it.</Text>
+          )}
+          <View style={styles.sentenceOptions}>
+            {(['m', 'f'] as const).map((item) => (
+              <Pressable
+                key={item}
+                accessibilityRole="button"
+                style={[styles.optionPill, gender === item && styles.optionPillActive]}
+                onPress={() => setGender(item)}>
+                <Text style={[styles.optionPillText, gender === item && styles.optionPillTextActive]}>
+                  {item === 'm' ? 'Male' : 'Female'}
+                </Text>
+              </Pressable>
+            ))}
+            <Pressable accessibilityRole="button" style={styles.optionPill} disabled={!sentence.length} onPress={speakSentence}>
+              <Text style={styles.optionPillText}>🔊 Speak</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" style={styles.optionPill} disabled={!sentence.length} onPress={() => setSentence([])}>
+              <Text style={styles.optionPillText}>Clear</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
 
       <View style={styles.resultCard}>
         <Text style={styles.sectionTitle}>Speech from the hearing person</Text>
@@ -467,6 +549,16 @@ const styles = StyleSheet.create({
   resultText: { color: '#132922', fontSize: 27, fontWeight: '800', textAlign: 'center' },
   transcript: { color: '#132922', fontSize: 20, lineHeight: 29, minHeight: 48 },
   arabic: { textAlign: 'right', writingDirection: 'rtl' },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8 },
+  chip: { backgroundColor: '#D4EBDD', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 7 },
+  chipText: { color: '#0B684F', fontSize: 14, fontWeight: '700' },
+  sentenceArabic: { fontSize: 24, lineHeight: 34, fontWeight: '700', minHeight: 0 },
+  sentenceEnglish: { color: '#3D5249', fontSize: 16, lineHeight: 22, fontWeight: '600', marginTop: 4 },
+  sentenceOptions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 12 },
+  optionPill: { backgroundColor: '#FBF8EF', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 7 },
+  optionPillActive: { backgroundColor: '#0B684F' },
+  optionPillText: { color: '#0B684F', fontSize: 13, fontWeight: '700' },
+  optionPillTextActive: { color: '#FFFFFF' },
   confidence: { color: '#4D6357', fontSize: 12, textAlign: 'center', marginTop: 5 },
   status: { color: '#64746B', fontSize: 12, marginTop: 8 },
   error: { color: '#B42318', fontSize: 12, marginTop: 8 },
